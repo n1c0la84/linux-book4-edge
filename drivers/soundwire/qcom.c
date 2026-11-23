@@ -1643,9 +1643,13 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 
 	ctrl->reg_read(ctrl, SWRM_COMP_HW_VERSION, &ctrl->version);
 
+	/*
+	 * Take the trigger type from the device tree. Forcing a rising edge
+	 * changes the mapping of a level interrupt, and the next probe after
+	 * an unbind then fails to map it ("type mismatch") and gets IRQ 0.
+	 */
 	ret = devm_request_threaded_irq(dev, ctrl->irq, NULL,
 					qcom_swrm_irq_handler,
-					IRQF_TRIGGER_RISING |
 					IRQF_ONESHOT,
 					"soundwire", ctrl);
 	if (ret) {
