@@ -61,6 +61,7 @@
 #define S2MM006_CONSUMER_COMMAND	0x12
 #define S2MM006_PROVIDER_COMMAND	0x09
 #define S2MM006_TX_REQUEST		BIT(6)
+#define SAMSUNG_EMUEC_PD_RETRIES	5
 #define S2MM006_TX_CONTINUE_ALT		BIT(1)
 #define S2MM006_DP_MODE_RECEIVED	BIT(2)
 #define S2MM006_DP_ENTER_RECEIVED	BIT(3)
@@ -110,6 +111,7 @@ struct samsung_emuec {
 	u8 dp_pin;
 	u32 requested_rdo;
 	u32 requested_pdo;
+	u8 pd_retries;
 	struct notifier_block pm_nb;
 	bool quiesced;
 	bool wake_armed;
@@ -279,6 +281,7 @@ static void samsung_emuec_detach(struct samsung_emuec *pdic)
 	pdic->dp_pin = 0;
 	pdic->requested_rdo = 0;
 	pdic->requested_pdo = 0;
+	pdic->pd_retries = 0;
 	pdic->usb_mode = USB_MODE_NONE;
 	pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
 	pdic->voltage_uv = 0;
@@ -471,6 +474,7 @@ static void samsung_emuec_update_pd(struct samsung_emuec *pdic)
 		/* A later contract loss must be allowed to request this PDO again. */
 		pdic->requested_rdo = 0;
 		pdic->requested_pdo = 0;
+		pdic->pd_retries = 0;
 		goto report;
 	}
 
@@ -484,6 +488,21 @@ static void samsung_emuec_update_pd(struct samsung_emuec *pdic)
 		else {
 			pdic->requested_rdo = requested;
 			pdic->requested_pdo = pdos[selected - 1];
+		}
+	} else if (!(status & S2MM006_TX_REQUEST)) {
+		/*
+		 * The request left the mailbox but the contract stayed below it
+		 * (seen on hot plug: 20 V requested, 5 V kept). Repeat it, one
+		 * second apart, a few times.
+		 */
+		if (pdic->pd_retries < SAMSUNG_EMUEC_PD_RETRIES) {
+			pdic->pd_retries++;
+			pdic->requested_rdo = 0;
+			pdic->requested_pdo = 0;
+			mod_delayed_work(system_dfl_wq, &pdic->work, HZ);
+			dev_info(&pdic->client->dev,
+				 "PD request %#x not taken (active %#x), retry %u\n",
+				 requested, active, pdic->pd_retries);
 		}
 	}
 	dev_dbg(&pdic->client->dev, "PD requested %#x, active %#x, TX %#x\n",
@@ -1021,6 +1040,7 @@ static int samsung_emuec_pm_notify(struct notifier_block *nb,
 			pdic->quiesced = false;
 			pdic->requested_rdo = 0;
 			pdic->requested_pdo = 0;
+			pdic->pd_retries = 0;
 			pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
 		}
 		enable_irq(pdic->client->irq);
