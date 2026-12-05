@@ -82,6 +82,7 @@ struct qcom_ubwc_cfg_data;
  * @inst_fw_caps_dec: an array of supported instance capabilities by decoder
  * @inst_fw_caps_enc: an array of supported instance capabilities by encoder
  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
+ * @hw_powered: tracks whether VPU power/clocks and IRQ are currently enabled
  */
 
 struct iris_core {
@@ -130,6 +131,7 @@ struct iris_core {
 	struct platform_inst_fw_cap		inst_fw_caps_enc[INST_FW_CAP_MAX];
 	struct dma_iova_state			*iova_state;
 	bool					use_tz;
+	bool					hw_powered;
 	struct video_firmware {
 		struct platform_device		*pdev;
 		struct iommu_domain		*iommu_domain;

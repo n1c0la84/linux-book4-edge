@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/interconnect.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
@@ -252,6 +253,7 @@ static void iris_remove(struct platform_device *pdev)
 	if (!core)
 		return;
 
+	cancel_delayed_work_sync(&core->sys_error_handler);
 	iris_core_deinit(core);
 
 	video_unregister_device(core->vdev_dec);
@@ -388,6 +390,7 @@ err_fw_deinit:
 static int __maybe_unused iris_pm_suspend(struct device *dev)
 {
 	struct iris_core *core;
+	bool need_sync = false;
 	int ret = 0;
 
 	core = dev_get_drvdata(dev);
@@ -397,9 +400,14 @@ static int __maybe_unused iris_pm_suspend(struct device *dev)
 		goto exit;
 
 	ret = iris_hfi_pm_suspend(core);
+	if (!ret)
+		need_sync = true;
 
 exit:
 	mutex_unlock(&core->lock);
+
+	if (need_sync)
+		synchronize_irq(core->irq);
 
 	return ret;
 }
@@ -407,6 +415,7 @@ exit:
 static int __maybe_unused iris_pm_resume(struct device *dev)
 {
 	struct iris_core *core;
+	bool need_sync = false;
 	int ret = 0;
 
 	core = dev_get_drvdata(dev);
@@ -416,10 +425,16 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 		goto exit;
 
 	ret = iris_hfi_pm_resume(core);
-	pm_runtime_mark_last_busy(core->dev);
+	if (ret)
+		need_sync = true;
+	else
+		pm_runtime_mark_last_busy(core->dev);
 
 exit:
 	mutex_unlock(&core->lock);
+
+	if (need_sync)
+		synchronize_irq(core->irq);
 
 	return ret;
 }

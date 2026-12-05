@@ -256,11 +256,11 @@ int iris_fw_load(struct iris_core *core)
 
 int iris_fw_unload(struct iris_core *core)
 {
-	int ret;
+	int ret = 0;
 
 	if (core->use_tz)
 		ret = qcom_pas_shutdown(IRIS_PAS_ID);
-	else
+	else if (core->hw_powered)
 		ret = iris_set_hw_state_no_tz(core, false);
 
 	if (core->fw.mapped_mem_size) {
