@@ -1176,12 +1176,13 @@ static int scmi_qcom_memlat_configure_events(struct scmi_device *sdev,
 		struct devfreq_dev_profile *profile = &memory->profile;
 
 		/*
-		 * CPUCP re-evaluates and re-votes at most once per cpucp_sample_ms,
-		 * so a new operating point can appear only that often. Polling at half
-		 * that period guarantees each distinct vote is observed in trans_stat
-		 * before it can change again.
+		 * CPUCP scales DDR/LLCC/DDR-QoS autonomously every
+		 * cpucp_sample_ms, and cur_freq reads query CPUCP on demand.
+		 * Leave periodic host polling disabled by default to avoid
+		 * continuous CPU0 SCMI mailbox traffic at idle; userspace can
+		 * enable polling_interval when trans_stat sampling is desired.
 		 */
-		profile->polling_ms = max(1U, info->cfg_data->cpucp_sample_ms / 2);
+		profile->polling_ms = 0;
 		profile->get_cur_freq = scmi_qcom_devfreq_get_cur_freq;
 		profile->initial_freq = range->max_freq_khz > 1 ?
 					(unsigned long)((u64)range->min_freq_khz * HZ_PER_KHZ) :
