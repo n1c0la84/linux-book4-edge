@@ -463,6 +463,14 @@ int update_devfreq(struct devfreq *devfreq)
 }
 EXPORT_SYMBOL(update_devfreq);
 
+static bool devfreq_remote_polling_stopped(struct devfreq *devfreq)
+{
+	return devfreq->governor &&
+	       IS_SUPPORTED_FLAG(devfreq->governor->flags, TRACK_REMOTE) &&
+	       !IS_SUPPORTED_FLAG(devfreq->governor->flags, IRQ_DRIVEN) &&
+	       !devfreq->profile->polling_ms;
+}
+
 /**
  * devfreq_monitor() - Periodically poll devfreq objects.
  * @work:	the work struct used to run devfreq_monitor periodically.
@@ -479,7 +487,7 @@ static void devfreq_monitor(struct work_struct *work)
 	if (err)
 		dev_err(&devfreq->dev, "dvfs failed with (%d) error\n", err);
 
-	if (devfreq->stop_polling)
+	if (devfreq->stop_polling || !devfreq->profile->polling_ms)
 		goto out;
 
 	queue_delayed_work(devfreq_wq, &devfreq->work,
@@ -575,7 +583,8 @@ void devfreq_monitor_suspend(struct devfreq *devfreq)
 		return;
 	}
 
-	devfreq_update_status(devfreq, devfreq->previous_freq);
+	if (!devfreq_remote_polling_stopped(devfreq))
+		devfreq_update_status(devfreq, devfreq->previous_freq);
 	devfreq->stop_polling = true;
 	mutex_unlock(&devfreq->lock);
 
@@ -650,11 +659,30 @@ void devfreq_update_interval(struct devfreq *devfreq, unsigned int *delay)
 	if (!new_delay) {
 		mutex_unlock(&devfreq->lock);
 		cancel_delayed_work_sync(&devfreq->work);
+		if (cur_delay && devfreq->governor &&
+		    IS_SUPPORTED_FLAG(devfreq->governor->flags, TRACK_REMOTE)) {
+			mutex_lock(&devfreq->lock);
+			if (!devfreq->stop_polling &&
+			    devfreq_remote_polling_stopped(devfreq))
+				devfreq_update_status(devfreq,
+						      devfreq->previous_freq);
+			mutex_unlock(&devfreq->lock);
+		}
 		return;
 	}
 
 	/* if current delay is zero, start polling with new delay */
 	if (!cur_delay) {
+		if (devfreq->governor &&
+		    IS_SUPPORTED_FLAG(devfreq->governor->flags, TRACK_REMOTE)) {
+			unsigned long freq;
+
+			if (devfreq->profile->get_cur_freq &&
+			    !devfreq->profile->get_cur_freq(devfreq->dev.parent,
+							    &freq))
+				devfreq->previous_freq = freq;
+			devfreq->stats.last_update = get_jiffies_64();
+		}
 		queue_delayed_work(devfreq_wq, &devfreq->work,
 			msecs_to_jiffies(devfreq->profile->polling_ms));
 		goto out;
@@ -1732,7 +1760,7 @@ static ssize_t trans_stat_show(struct device *dev,
 		return sysfs_emit(buf, "Not Supported.\n");
 
 	mutex_lock(&df->lock);
-	if (!df->stop_polling &&
+	if (!df->stop_polling && !devfreq_remote_polling_stopped(df) &&
 			devfreq_update_status(df, df->previous_freq)) {
 		mutex_unlock(&df->lock);
 		return 0;
