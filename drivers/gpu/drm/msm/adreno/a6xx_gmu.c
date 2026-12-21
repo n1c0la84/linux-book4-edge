@@ -1380,11 +1380,21 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the GPU to the current freq */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
 
+	/*
+	 * When GMU handles DDR/LLCC bandwidth voting via HFI, drop the
+	 * temporary APSS boot vote set by a6xx_gmu_set_initial_bw() so it
+	 * does not pin DDR/LLCC while GMU scales down.
+	 */
+	if (!gmu->legacy && adreno_gpu->info->a6xx &&
+	    adreno_gpu->info->a6xx->bcms && gmu->nr_gpu_bws > 1)
+		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
+
 	return 0;
 
 disable_irq:
 	disable_irq(gmu->gmu_irq);
 	a6xx_rpmh_stop(gmu);
+	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
 disable_clk:
 	clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
 rpm_put:
