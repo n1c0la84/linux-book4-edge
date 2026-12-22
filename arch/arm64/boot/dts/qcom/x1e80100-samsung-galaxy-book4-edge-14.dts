@@ -234,3 +234,24 @@
 &{/soc@0/ctcu@10001000} {
 	status = "disabled";
 };
+
+/*
+ * Drop regulator-always-on on three 14"-verified rails so they power off in
+ * s2idle (-6.1 mA / -103 mW overnight, 21-22 Dec 2026):
+ *   - vreg_misc_3p3: only consumer on 14" is touchscreen@5d (i2c_hid_of drops
+ *     vdd in suspend).
+ *   - vreg_l7b_2p8: only consumer is runtime-suspended camera@36; always-on
+ *     pinned parent vreg_bob2 in fast mode.
+ *   - vreg_l12b_1p2: 0 DT consumers on 14" (Windows PEP SDC2, off in D3).
+ */
+&vreg_misc_3p3 {
+	/delete-property/ regulator-always-on;
+};
+
+&vreg_l7b_2p8 {
+	/delete-property/ regulator-always-on;
+};
+
+&vreg_l12b_1p2 {
+	/delete-property/ regulator-always-on;
+};
