@@ -25,6 +25,63 @@
 			default-state = "off";
 		};
 	};
+
+	/*
+	 * Chained camera power enables under vreg_l7b_2p8 in Windows
+	 * CAMF_RES_QRD.bin power-on order (l7b -> 225 -> 221 -> 99 [1 ms] ->
+	 * 96 [1 ms]) and reverse power-off order, replacing permanent hogs.
+	 */
+	vreg_cam_en_225: regulator-cam-en-225 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_CAM_EN_225";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 225 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&cam_en_225_state>;
+		pinctrl-names = "default";
+		vin-supply = <&vreg_l7b_2p8>;
+	};
+
+	vreg_cam_shutter_221: regulator-cam-shutter-221 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_CAM_SHUTTER_221";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 221 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&cam_shutter_221_state>;
+		pinctrl-names = "default";
+		vin-supply = <&vreg_cam_en_225>;
+	};
+
+	vreg_cam_vdd_99: regulator-cam-vdd-99 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_CAM_VDD_99";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 99 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&cam_vdd_99_state>;
+		pinctrl-names = "default";
+		vin-supply = <&vreg_cam_shutter_221>;
+	};
+
+	vreg_cam_vdd_96: regulator-cam-vdd-96 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_CAM_VDD_96";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&cam_vdd_96_state>;
+		pinctrl-names = "default";
+		vin-supply = <&vreg_cam_vdd_99>;
+	};
 };
 
 &camss {
@@ -62,8 +119,8 @@
 		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clock-rates = <19200000>;
 
-		avdd-supply = <&vreg_l7b_2p8>;
-		dvdd-supply = <&vreg_l7b_2p8>;
+		avdd-supply = <&vreg_cam_vdd_99>;
+		dvdd-supply = <&vreg_cam_vdd_96>;
 		dovdd-supply = <&vreg_l10b_1p8>;
 
 		leds = <&cam_privacy_led>;
@@ -90,6 +147,10 @@
 		hid-descr-addr = <0xe>;
 		interrupts-extended = <&tlmm 3 IRQ_TYPE_LEVEL_LOW>;
 
+		vdd-supply = <&vreg_misc_3p3>;
+		vddl-supply = <&vreg_l15b_1p8>;
+		post-power-on-delay-ms = <150>;
+
 		pinctrl-0 = <&tpad_default>;
 		pinctrl-names = "default";
 	};
@@ -100,33 +161,32 @@
 };
 
 &tlmm {
-	/* Raised before the sensor is reset (Windows CAMF_RES_QRD.bin: 99, then 96) */
-	cam-vdd-en-96-hog {
-		gpio-hog;
-		gpios = <96 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "cam-vdd-en-96";
+	cam_en_225_state: cam-en-225-state {
+		pins = "gpio225";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
-	cam-vdd-en-99-hog {
-		gpio-hog;
-		gpios = <99 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "cam-vdd-en-99";
+	cam_shutter_221_state: cam-shutter-221-state {
+		pins = "gpio221";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
-	cam-shutter-hog {
-		gpio-hog;
-		gpios = <221 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "cam-shutter-enable";
+	cam_vdd_99_state: cam-vdd-99-state {
+		pins = "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
-	cam-enable-hog {
-		gpio-hog;
-		gpios = <225 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "cam-enable";
+	cam_vdd_96_state: cam-vdd-96-state {
+		pins = "gpio96";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	cam_indicator_en: cam-indicator-en-state {
@@ -238,8 +298,8 @@
 /*
  * Drop regulator-always-on on three 14"-verified rails so they power off in
  * s2idle (-6.1 mA / -103 mW overnight, 21-22 Dec 2026):
- *   - vreg_misc_3p3: only consumer on 14" is touchscreen@5d (i2c_hid_of drops
- *     vdd in suspend).
+ *   - vreg_misc_3p3: consumers on 14" are touchscreen@5d and touchpad@40
+ *     (neither is a wakeup-source; i2c_hid_of drops vdd in suspend).
  *   - vreg_l7b_2p8: only consumer is runtime-suspended camera@36; always-on
  *     pinned parent vreg_bob2 in fast mode.
  *   - vreg_l12b_1p2: 0 DT consumers on 14" (Windows PEP SDC2, off in D3).
