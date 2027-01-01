@@ -44,6 +44,8 @@
 #define GALAXYBOOK_EC_BAT_CHARGING	BIT(1)
 #define GALAXYBOOK_EC_BAT_FULL		BIT(3)
 
+#define GALAXYBOOK_BATTERY_CACHE_TTL	(2 * HZ)
+
 struct galaxybook_battery_data {
 	int status;
 	int present;
@@ -68,8 +70,8 @@ struct samsung_galaxybook_ec {
 	/* Serializes mailbox transactions and cached supply/profile state. */
 	struct mutex lock;
 	struct galaxybook_battery_data data;
-	/* jiffies of the last successful battery read, under lock. */
-	unsigned long refreshed;
+	unsigned long last_refresh;
+	bool notify_pending;
 };
 
 static int galaxybook_ec_read_mailbox(struct i2c_client *client, u16 address,
@@ -407,27 +409,35 @@ static enum power_supply_property galaxybook_battery_properties[] = {
 /*
  * The EC raises its interrupt for plug and unplug events only, not for
  * charge, voltage or current changes, so the cached values go stale on
- * battery and while charging. Re-read when they are older than a second,
- * as the ACPI battery driver does with _BST. Reads do not send
- * power_supply_changed(), so polling userspace cannot loop on uevents.
+ * battery and while charging. Refresh with a 2-second TTL when reading
+ * dynamic properties, back off for the same TTL on error, and record
+ * notify_pending so an expired-cache read racing ahead of an EC IRQ
+ * never drops power_supply_changed().
  */
-static void galaxybook_battery_update(struct samsung_galaxybook_ec *ec)
+static void galaxybook_battery_update_locked(struct samsung_galaxybook_ec *ec,
+					     bool force)
 {
 	struct galaxybook_battery_data data = {};
 	int ret;
 
 	lockdep_assert_held(&ec->lock);
 
-	if (time_before(jiffies, ec->refreshed + HZ))
+	if (!force &&
+	    time_before(jiffies, ec->last_refresh + GALAXYBOOK_BATTERY_CACHE_TTL))
 		return;
 
 	ret = galaxybook_battery_refresh(ec, &data);
+	ec->last_refresh = jiffies;
 	if (ret) {
-		dev_warn_ratelimited(&ec->client->dev, "EC read failed: %d\n", ret);
+		dev_warn_ratelimited(&ec->client->dev,
+				     "EC battery refresh failed: %d\n", ret);
 		return;
 	}
-	ec->data = data;
-	ec->refreshed = jiffies;
+
+	if (memcmp(&ec->data, &data, sizeof(data))) {
+		ec->data = data;
+		ec->notify_pending = true;
+	}
 }
 
 static int galaxybook_battery_get_property(struct power_supply *psy,
@@ -439,7 +449,21 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
 	int value;
 
 	guard(mutex)(&ec->lock);
-	galaxybook_battery_update(ec);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_STATUS:
+	case POWER_SUPPLY_PROP_PRESENT:
+	case POWER_SUPPLY_PROP_CAPACITY:
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		galaxybook_battery_update_locked(ec, false);
+		break;
+	default:
+		break;
+	}
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -500,9 +524,9 @@ static int galaxybook_ac_get_property(struct power_supply *psy,
 	struct samsung_galaxybook_ec *ec = power_supply_get_drvdata(psy);
 
 	guard(mutex)(&ec->lock);
-	galaxybook_battery_update(ec);
 	switch (prop) {
 	case POWER_SUPPLY_PROP_ONLINE:
+		galaxybook_battery_update_locked(ec, false);
 		val->intval = ec->data.ac_online;
 		return 0;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -551,6 +575,7 @@ static void galaxybook_external_power_changed(struct power_supply *psy)
 	if (ret)
 		dev_warn_ratelimited(&ec->client->dev,
 				     "failed to update EC input budget: %d\n", ret);
+	ec->last_refresh = jiffies - GALAXYBOOK_BATTERY_CACHE_TTL;
 }
 
 static const struct power_supply_desc galaxybook_battery_desc = {
@@ -679,26 +704,18 @@ static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
 static irqreturn_t galaxybook_ec_irq_thread(int irq, void *ptr)
 {
 	struct samsung_galaxybook_ec *ec = ptr;
-	struct galaxybook_battery_data data = {};
-	bool changed = false;
-	int ret;
+	bool changed;
 
 	if (galaxybook_ec_handle_event(ec))
 		return IRQ_HANDLED;
 
 	scoped_guard(mutex, &ec->lock) {
-		ret = galaxybook_battery_refresh(ec, &data);
-		if (ret) {
-			dev_warn_ratelimited(&ec->client->dev,
-					     "EC read failed: %d\n", ret);
-		} else {
-			changed = memcmp(&ec->data, &data, sizeof(data));
-			ec->data = data;
-			ec->refreshed = jiffies;
-		}
+		galaxybook_battery_update_locked(ec, true);
+		changed = ec->notify_pending;
+		ec->notify_pending = false;
 	}
 
-	if (!ret && changed) {
+	if (changed) {
 		power_supply_changed(ec->battery);
 		power_supply_changed(ec->ac);
 	}
@@ -732,7 +749,7 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 	ret = galaxybook_battery_refresh(ec, &ec->data);
 	if (ret)
 		return dev_err_probe(&client->dev, ret, "failed to read EC battery\n");
-	ec->refreshed = jiffies;
+	ec->last_refresh = jiffies;
 
 	cfg.drv_data = ec;
 	cfg.fwnode = dev_fwnode(&client->dev);
@@ -819,8 +836,20 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 static int galaxybook_ec_resume(struct device *dev)
 {
 	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	bool changed;
 
 	galaxybook_external_power_changed(ec->ac);
+
+	scoped_guard(mutex, &ec->lock) {
+		galaxybook_battery_update_locked(ec, true);
+		changed = ec->notify_pending;
+		ec->notify_pending = false;
+	}
+
+	if (changed) {
+		power_supply_changed(ec->battery);
+		power_supply_changed(ec->ac);
+	}
 	return 0;
 }
 
