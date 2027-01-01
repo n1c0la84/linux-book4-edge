@@ -3,6 +3,7 @@
  * Copyright (c) 2013-2016, Linux Foundation. All rights reserved.
  */
 
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/cleanup.h>
@@ -10,12 +11,14 @@
 #include <linux/devfreq.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interconnect.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/reset-controller.h>
+#include <linux/suspend.h>
 #include <linux/time.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
@@ -1562,6 +1565,154 @@ static const struct reset_control_ops ufs_qcom_reset_ops = {
 	.deassert = ufs_qcom_reset_deassert,
 };
 
+static bool gb4_suspend_hold;
+module_param_named(suspend_hold, gb4_suspend_hold, bool, 0444);
+MODULE_PARM_DESC(suspend_hold, "True when Book4 Edge 14 in-kernel UFS suspend hold is active");
+
+static const char * const ufs_qcom_gb4_hold_clks[] = {
+	"core_clk",
+	"bus_aggr_clk",
+	"iface_clk",
+	"core_clk_unipro",
+	"ref_clk",
+};
+
+static void ufs_qcom_suspend_hold_drop(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	int err;
+
+	if (host->suspend_cpu_held) {
+		err = icc_set_bw(host->suspend_icc_cpu, 0, 0);
+		if (err)
+			dev_warn(dev, "failed to release UFS CPU suspend floor: %d\n", err);
+		else
+			host->suspend_cpu_held = false;
+	}
+
+	if (host->suspend_ddr_held) {
+		err = icc_set_bw(host->suspend_icc_ddr, 0, 0);
+		if (err)
+			dev_warn(dev, "failed to release UFS DDR suspend floor: %d\n", err);
+		else
+			host->suspend_ddr_held = false;
+	}
+
+	if (host->suspend_clks_held) {
+		clk_bulk_disable_unprepare(host->num_suspend_clks, host->suspend_clks);
+		host->suspend_clks_held = false;
+	}
+}
+
+static void ufs_qcom_suspend_hold_release(void *data)
+{
+	struct ufs_qcom_host *host = data;
+
+	unregister_pm_notifier(&host->pm_nb);
+	ufs_qcom_suspend_hold_drop(host);
+	gb4_suspend_hold = false;
+}
+
+static int ufs_qcom_pm_notify(struct notifier_block *nb,
+			      unsigned long action, void *data)
+{
+	struct ufs_qcom_host *host = container_of(nb, struct ufs_qcom_host, pm_nb);
+	struct device *dev = host->hba->dev;
+	int err;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		if (!host->suspend_clks_held) {
+			err = clk_bulk_prepare_enable(host->num_suspend_clks,
+						      host->suspend_clks);
+			if (err) {
+				dev_err(dev, "failed to enable UFS suspend hold clocks: %d\n", err);
+				return notifier_from_errno(err);
+			}
+			host->suspend_clks_held = true;
+		}
+
+		if (!host->suspend_ddr_held) {
+			err = icc_set_bw(host->suspend_icc_ddr, 1, INT_MAX);
+			if (err) {
+				dev_err(dev, "failed to raise UFS DDR suspend floor: %d\n", err);
+				ufs_qcom_suspend_hold_drop(host);
+				return notifier_from_errno(err);
+			}
+			host->suspend_ddr_held = true;
+		}
+
+		if (!host->suspend_cpu_held) {
+			err = icc_set_bw(host->suspend_icc_cpu, 1, INT_MAX);
+			if (err) {
+				dev_err(dev, "failed to raise UFS CPU suspend floor: %d\n", err);
+				ufs_qcom_suspend_hold_drop(host);
+				return notifier_from_errno(err);
+			}
+			host->suspend_cpu_held = true;
+		}
+		break;
+
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		ufs_qcom_suspend_hold_drop(host);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static int ufs_qcom_gb4_suspend_hold_init(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	int i, err;
+
+	if (!of_machine_is_compatible("samsung,galaxy-book4-edge-14"))
+		return 0;
+
+	host->num_suspend_clks = ARRAY_SIZE(ufs_qcom_gb4_hold_clks);
+	host->suspend_clks = devm_kcalloc(dev, host->num_suspend_clks,
+					  sizeof(*host->suspend_clks), GFP_KERNEL);
+	if (!host->suspend_clks)
+		return -ENOMEM;
+
+	for (i = 0; i < host->num_suspend_clks; i++)
+		host->suspend_clks[i].id = ufs_qcom_gb4_hold_clks[i];
+
+	err = devm_clk_bulk_get(dev, host->num_suspend_clks, host->suspend_clks);
+	if (err)
+		return dev_err_probe(dev, err, "failed to get UFS suspend hold clocks\n");
+
+	host->suspend_icc_ddr = devm_of_icc_get(dev, "ufs-ddr");
+	if (IS_ERR(host->suspend_icc_ddr))
+		return dev_err_probe(dev, PTR_ERR(host->suspend_icc_ddr),
+				     "failed to acquire UFS DDR suspend hold path\n");
+
+	host->suspend_icc_cpu = devm_of_icc_get(dev, "cpu-ufs");
+	if (IS_ERR(host->suspend_icc_cpu))
+		return dev_err_probe(dev, PTR_ERR(host->suspend_icc_cpu),
+				     "failed to acquire UFS CPU suspend hold path\n");
+
+	icc_set_tag(host->suspend_icc_ddr, QCOM_ICC_TAG_ACTIVE_ONLY);
+	icc_set_tag(host->suspend_icc_cpu, QCOM_ICC_TAG_ACTIVE_ONLY);
+
+	host->pm_nb.notifier_call = ufs_qcom_pm_notify;
+	err = register_pm_notifier(&host->pm_nb);
+	if (err)
+		return err;
+
+	err = devm_add_action_or_reset(dev, ufs_qcom_suspend_hold_release, host);
+	if (err)
+		return err;
+
+	gb4_suspend_hold = true;
+	dev_info(dev, "holding UFS clocks and active-only interconnect across suspend\n");
+	return 0;
+}
+
 static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 {
 	struct device *dev = host->hba->dev;
@@ -1642,6 +1793,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	}
 
 	err = ufs_qcom_icc_init(host);
+	if (err)
+		goto out_variant_clear;
+
+	err = ufs_qcom_gb4_suspend_hold_init(host);
 	if (err)
 		goto out_variant_clear;
 
