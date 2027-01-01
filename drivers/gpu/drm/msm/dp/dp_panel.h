@@ -36,6 +36,8 @@ struct msm_dp_panel {
 	struct drm_connector *connector;
 	struct msm_dp_display_mode msm_dp_mode;
 	struct msm_dp_panel_psr psr_cap;
+	bool avr_sink;
+	bool msa_ignore;
 	bool video_test;
 	bool vsc_sdp_supported;
 	u32 hw_revision;

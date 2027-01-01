@@ -601,6 +601,19 @@ static void dpu_hw_intf_program_intf_cmd_cfg(struct dpu_hw_intf *intf,
 	DPU_REG_WRITE(&intf->hw, INTF_CONFIG2, intf_cfg2);
 }
 
+static void dpu_hw_intf_set_avr(struct dpu_hw_intf *intf, u32 period)
+{
+	if (period)
+		DPU_REG_WRITE(&intf->hw, INTF_AVR_VTOTAL, period);
+	DPU_REG_WRITE(&intf->hw, INTF_AVR_MODE, 0); /* continuous */
+	DPU_REG_WRITE(&intf->hw, INTF_AVR_CONTROL, period ? BIT(0) : 0);
+}
+
+static void dpu_hw_intf_trigger_avr(struct dpu_hw_intf *intf)
+{
+	DPU_REG_WRITE(&intf->hw, INTF_AVR_TRIGGER, BIT(0));
+}
+
 /**
  * dpu_hw_intf_init() - Initializes the INTF driver for the passed
  * interface catalog entry.
@@ -635,6 +648,12 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	c->cap = cfg;
 
 	c->mdss_ver = mdss_rev;
+
+	if (mdss_rev->core_major_ver == 9 && mdss_rev->core_minor_ver == 2 &&
+	    cfg->type == INTF_DP) {
+		c->ops.set_avr = dpu_hw_intf_set_avr;
+		c->ops.trigger_avr = dpu_hw_intf_trigger_avr;
+	}
 
 	c->ops.setup_timing_gen = dpu_hw_intf_setup_timing_engine;
 	c->ops.setup_prg_fetch  = dpu_hw_intf_setup_prg_fetch;

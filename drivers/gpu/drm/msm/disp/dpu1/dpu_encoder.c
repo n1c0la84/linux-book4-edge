@@ -2059,6 +2059,49 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 					 dsc, dsc_common_mode, initial_lines);
 }
 
+/*
+ * Bridge enable (and hence link training) has completed by kickoff. Keep
+ * the native stream running across VRR_ENABLED changes. The INTF counts
+ * bus cycles, not lines or source pixels. Round down to stay above 48 Hz.
+ */
+static void dpu_encoder_update_avr(struct dpu_encoder_virt *enc, bool reset)
+{
+	struct drm_encoder *encoder = &enc->base;
+	struct msm_drm_private *priv = encoder->dev->dev_private;
+	struct dpu_encoder_phys *phys = enc->phys_encs[0];
+	struct dpu_hw_intf *intf;
+	const struct drm_display_mode *m;
+	unsigned long flags;
+	u32 lines, period = 0;
+	bool enable;
+
+	if (enc->disp_info.intf_type != INTF_DP || enc->num_phys_encs != 1 ||
+	    !phys || !phys->hw_intf || !phys->hw_intf->ops.set_avr)
+		return;
+
+	intf = phys->hw_intf;
+	m = &phys->cached_mode;
+	enable = encoder->crtc && encoder->crtc->state->vrr_enabled &&
+		 !drm_crtc_in_clone_mode(encoder->crtc->state) &&
+		 !enc->dsc && !phys->hw_cdm && m->clock == 655130 && m->htotal == 2980 &&
+		 m->vtotal == 1832 && phys->split_role == ENC_ROLE_SOLO &&
+		 msm_dp_book4_avr_ready(priv->kms->dp[enc->disp_info.h_tile_instance[0]]);
+	if (enable == phys->avr_active && !(reset && enable))
+		return;
+
+	if (enable) {
+		lines = div_u64((u64)m->clock * 1000, m->htotal * 48);
+		period = lines * (m->htotal >> dpu_encoder_is_widebus_enabled(encoder));
+	}
+
+	spin_lock_irqsave(phys->enc_spinlock, flags);
+	intf->ops.set_avr(intf, period);
+	phys->avr_active = enable;
+	spin_unlock_irqrestore(phys->enc_spinlock, flags);
+	phys->hw_ctl->ops.update_pending_flush_intf(phys->hw_ctl, intf->idx);
+	drm_info(encoder->dev, "Book4 AVR: enabled=%d period=%u\n", enable, period);
+}
+
 /**
  * dpu_encoder_prepare_for_kickoff - schedule double buffer flip of the ctl
  *	path (i.e. ctl flush and start) at next appropriate time.
@@ -2097,6 +2140,8 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
 		}
 	}
+
+	dpu_encoder_update_avr(dpu_enc, needs_hw_reset);
 
 	if (dpu_enc->dsc)
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);

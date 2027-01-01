@@ -32,6 +32,10 @@ static bool psr_enabled = false;
 module_param(psr_enabled, bool, 0);
 MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
 
+static bool book4_avr;
+module_param(book4_avr, bool, 0444);
+MODULE_PARM_DESC(book4_avr, "Experimental SDC4189 eDP adaptive refresh (default off)");
+
 #define HPD_STRING_SIZE 30
 
 enum {
@@ -270,6 +274,8 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	const struct drm_edid *drm_edid = NULL;
 
+	dp->panel->avr_sink = false;
+	dp->panel->msa_ignore = false;
 	rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
 	if (rc)
 		goto end;
@@ -299,6 +305,17 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 						 dp->panel->downstream_ports);
 
 	dp->msm_dp_display.psr_supported = dp->panel->psr_cap.version && psr_enabled;
+
+	/*
+	 * The only advertised mode is native. Never infer support from
+	 * MSA_TIMING_PAR_IGNORED alone on a single-mode panel.
+	 */
+	dp->panel->avr_sink = book4_avr && !psr_enabled && dp->msm_dp_display.is_edp &&
+		connector->vrr_capable_property && drm_edid &&
+		drm_edid_get_panel_id(drm_edid) ==
+			drm_edid_encode_panel_id('S', 'D', 'C', 0x4189) &&
+		info->monitor_range.min_vfreq == 48 && info->monitor_range.max_vfreq == 120 &&
+		(dp->panel->dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED);
 
 	dp->audio_supported = info->has_audio;
 	msm_dp_panel_handle_sink_request(dp->panel, drm_edid);
@@ -1346,6 +1363,17 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
 }
 
+bool msm_dp_book4_avr_ready(const struct msm_dp *display)
+{
+	const struct msm_dp_display_private *dp;
+
+	if (!display || !display->is_edp || !display->power_on || display->psr_supported)
+		return false;
+
+	dp = container_of_const(display, struct msm_dp_display_private, msm_dp_display);
+	return dp->panel->avr_sink && dp->panel->msa_ignore;
+}
+
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
 {
 	struct msm_dp_display_private *dp;
@@ -1400,6 +1428,10 @@ int msm_dp_modeset_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
 
 	msm_dp_priv->panel->connector = msm_dp_display->connector;
 
+	if (book4_avr && !psr_enabled && msm_dp_display->is_edp &&
+	    of_machine_is_compatible("samsung,galaxy-book4-edge-14"))
+		return drm_connector_attach_vrr_capable_property(msm_dp_display->connector);
+
 	return 0;
 }
 
@@ -1425,6 +1457,10 @@ void msm_dp_display_atomic_pre_enable(struct msm_dp *msm_dp_display,
 			return;
 
 		/* The panel is prepared; read link limits before selecting bpp. */
+		dp->panel->avr_sink = false;
+		dp->panel->msa_ignore = false;
+		if (msm_dp_display->connector->vrr_capable_property)
+			drm_connector_set_vrr_capable_property(msm_dp_display->connector, false);
 		msm_dp_hpd_plug_handle(dp);
 	}
 
@@ -1453,6 +1489,14 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
 	rc = msm_dp_display_enable(dp, dp->panel);
 	if (rc)
 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
+
+	if (msm_dp_display->connector->vrr_capable_property) {
+		bool ready = msm_dp_book4_avr_ready(msm_dp_display);
+
+		drm_connector_set_vrr_capable_property(msm_dp_display->connector, ready);
+		drm_info(dp->drm_dev, "Book4 eDP: AVR sink=%d MSA ignore=%d ready=%d\n",
+			 dp->panel->avr_sink, dp->panel->msa_ignore, ready);
+	}
 
 	rc = msm_dp_display_post_enable(msm_dp_display);
 	if (rc) {

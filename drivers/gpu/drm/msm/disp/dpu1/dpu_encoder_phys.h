@@ -159,6 +159,7 @@ enum dpu_intr_idx {
  * @split_role:		Role to play in a split-panel configuration
  * @intf_mode:		Interface mode
  * @enc_spinlock:	Virtual-Encoder-Wide Spin Lock for IRQ purposes
+ * @avr_active: continuous adaptive refresh programmed on this INTF
  * @enable_state:	Enable state tracking
  * @vblank_refcount:	Reference count of vblank request
  * @vsync_cnt:		Vsync count for the physical encoder
@@ -189,6 +190,7 @@ struct dpu_encoder_phys {
 	enum dpu_enc_split_role split_role;
 	enum dpu_intf_mode intf_mode;
 	spinlock_t *enc_spinlock;
+	bool avr_active;
 	enum dpu_enc_enable_state enable_state;
 	int vblank_refcount;
 	atomic_t vsync_cnt;

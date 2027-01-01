@@ -602,6 +602,10 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	if (phys_enc->avr_active) {
+		phys_enc->hw_intf->ops.set_avr(phys_enc->hw_intf, 0);
+		phys_enc->avr_active = false;
+	}
 	phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
 	if (dpu_encoder_phys_vid_is_master(phys_enc))
 		dpu_encoder_phys_inc_pending(phys_enc);
@@ -666,6 +670,9 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->enable_state = DPU_ENC_ENABLED;
 	}
+
+	if (phys_enc->avr_active)
+		phys_enc->hw_intf->ops.trigger_avr(phys_enc->hw_intf);
 }
 
 static void dpu_encoder_phys_vid_irq_enable(struct dpu_encoder_phys *phys_enc)

@@ -1649,6 +1649,18 @@ static int msm_dp_ctrl_link_train_1_2(struct msm_dp_ctrl_private *ctrl,
 	return 0;
 }
 
+static bool msm_dp_book4_native(const struct msm_dp_panel *panel)
+{
+	const struct drm_display_mode *m = &panel->msm_dp_mode.drm_mode;
+
+	return panel->avr_sink && !panel->video_test && !panel->msm_dp_mode.out_fmt_is_yuv_420 &&
+	       m->clock == 655130 && m->hdisplay == 2880 && m->htotal == 2980 &&
+	       m->hsync_start == 2912 && m->hsync_end == 2920 && !m->hskew &&
+	       m->vdisplay == 1800 && m->vtotal == 1832 && m->vscan <= 1 &&
+	       m->vsync_start == 1808 && m->vsync_end == 1816 &&
+	       m->flags == (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC);
+}
+
 static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 			struct msm_dp_panel *panel,
 			int *training_step)
@@ -1657,6 +1669,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	int ret = 0;
 	const u8 *dpcd = panel->dpcd;
 	u8 encoding[] = { 0, DP_SET_ANSI_8B10B };
+	u8 value;
+	ssize_t written;
 	u8 assr;
 	struct msm_dp_link_info link_info = {0};
 
@@ -1673,7 +1687,22 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 		encoding[0] |= DP_SPREAD_AMP_0_5;
 
 	/* config DOWNSPREAD_CTRL and MAIN_LINK_CHANNEL_CODING_SET */
-	drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
+	panel->msa_ignore = false;
+	if (msm_dp_book4_native(panel))
+		encoding[0] |= DP_MSA_TIMING_PAR_IGNORE_EN;
+
+	written = drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
+	if (encoding[0] & DP_MSA_TIMING_PAR_IGNORE_EN) {
+		if (written == 2 &&
+		    drm_dp_dpcd_readb(ctrl->aux, DP_DOWNSPREAD_CTRL, &value) == 1 &&
+		    (value & DP_MSA_TIMING_PAR_IGNORE_EN)) {
+			panel->msa_ignore = true;
+		} else {
+			drm_warn(ctrl->drm_dev, "Book4 MSA ignore failed, falling back to fixed timing\n");
+			encoding[0] &= ~DP_MSA_TIMING_PAR_IGNORE_EN;
+			drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
+		}
+	}
 
 	if (drm_dp_alternate_scrambler_reset_cap(dpcd)) {
 		assr = DP_ALTERNATE_SCRAMBLER_RESET_ENABLE;
@@ -1703,6 +1732,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	}
 
 end:
+	if (ret)
+		panel->msa_ignore = false;
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, 0);
 
 	return ret;

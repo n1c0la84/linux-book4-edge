@@ -60,6 +60,8 @@ struct dpu_hw_intf_cmd_mode_cfg {
  * struct dpu_hw_intf_ops : Interface to the interface Hw driver functions
  *  Assumption is these functions will be called after clocks are enabled
  * @setup_timing_gen : programs the timing engine
+ * @set_avr: continuous adaptive refresh, zero period disables it
+ * @trigger_avr: end extended blanking after a frame kickoff
  * @setup_prg_fetch  : enables/disables the programmable fetch logic
  * @enable_timing: enable/disable timing engine
  * @get_status: returns if timing engine is enabled or not
@@ -81,6 +83,9 @@ struct dpu_hw_intf_ops {
 	void (*setup_timing_gen)(struct dpu_hw_intf *intf,
 			const struct dpu_hw_intf_timing_params *p,
 			const struct msm_format *fmt);
+
+	void (*set_avr)(struct dpu_hw_intf *intf, u32 period);
+	void (*trigger_avr)(struct dpu_hw_intf *intf);
 
 	void (*setup_prg_fetch)(struct dpu_hw_intf *intf,
 			const struct dpu_hw_intf_prog_fetch *fetch);
