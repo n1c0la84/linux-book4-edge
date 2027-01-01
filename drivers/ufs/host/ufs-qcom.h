@@ -5,7 +5,6 @@
 #ifndef UFS_QCOM_H_
 #define UFS_QCOM_H_
 
-#include <linux/notifier.h>
 #include <linux/reset-controller.h>
 #include <linux/reset.h>
 #include <soc/qcom/ice.h>
@@ -338,15 +337,6 @@ struct ufs_qcom_host {
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
-
-	struct clk_bulk_data *suspend_clks;
-	int num_suspend_clks;
-	struct icc_path *suspend_icc_ddr;
-	struct icc_path *suspend_icc_cpu;
-	struct notifier_block pm_nb;
-	bool suspend_clks_held;
-	bool suspend_ddr_held;
-	bool suspend_cpu_held;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;
